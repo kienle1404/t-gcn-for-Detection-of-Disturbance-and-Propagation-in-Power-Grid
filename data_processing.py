@@ -77,27 +77,49 @@ class PMUDataProcessor:
         self.grid_names = grid_names
         return self.grid_name_to_idx, grid_names
 
-    def load_sensor_data(self, sensor_id: int, columns: List[str] = None) -> pd.DataFrame:
-        """Load time-series for a single sensor."""
+    def load_sensor_data(self, sensor_id: int, columns: List[str] = None,
+                         time_axis: str = 'received') -> pd.DataFrame:
+        """Load time-series for a single sensor, sorted by the chosen time axis.
+
+        Adds a `timestamp` column carrying the chosen axis, so callers can align
+        on real timestamps rather than on row position.
+
+        time_axis:
+          'received'  - sort by the `ReceivedTime` column (historical default).
+          'datetime'  - sort by the parquet index, which is the GPS measurement
+                        time. `data/README.txt`: "The received time recorded by
+                        the server ... can be ignored, as it does not reflect the
+                        true measurement timestamp." The index is written without
+                        a name, so it is easy to miss.
+
+        The axis matters beyond bookkeeping: `compute_features` differences and
+        unwraps in row order. `np.unwrap` is cumulative, so a single out-of-order
+        sample injects a +/-2*pi that persists for the rest of the series. About
+        10 samples share each `ReceivedTime` stamp, making tie order arbitrary.
+        """
+        if time_axis not in ('received', 'datetime'):
+            raise ValueError(f"time_axis must be 'received' or 'datetime', got {time_axis!r}")
         if columns is None:
             columns = ['Frequency', 'VoltageAngle', 'VoltageMagnitude', 'ReceivedTime']
-        
-        fname = self.data_dir / f'{sensor_id}-*.parquet'
+
         files = list(self.data_dir.glob(f'{sensor_id}-*.parquet'))
-        
+
         if not files:
             raise FileNotFoundError(f'No parquet file found for sensor {sensor_id}')
-        
+
         try:
             df = pd.read_parquet(files[0], columns=columns)
         except Exception as e:
             print(f"Error reading {files[0]}: {e}")
             return None
-        
-        # Ensure datetime and sort
+
         df['ReceivedTime'] = pd.to_datetime(df['ReceivedTime'])
-        df = df.sort_values('ReceivedTime').reset_index(drop=True)
-        
+        if time_axis == 'datetime':
+            df['timestamp'] = pd.to_datetime(df.index)
+        else:
+            df['timestamp'] = df['ReceivedTime']
+        df = df.sort_values('timestamp').reset_index(drop=True)
+
         return df
 
     def compute_features(self, df: pd.DataFrame) -> Dict[str, np.ndarray]:

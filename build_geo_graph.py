@@ -37,10 +37,11 @@ warnings.filterwarnings('ignore')
 # CONFIG
 # ============================================================================
 
-DATA_DIR = Path("data")
-METADATA_FILE = DATA_DIR / "FDRLocation.xlsx"
-TIMESERIES_DIR = DATA_DIR / "2024-06-01"
-RESULTS_DIR = Path("results")
+# DATA_DIR = Path("data")
+DATA_DIR = Path("../data")
+METADATA_FILE = Path(f"{DATA_DIR}/FDRLocation.xlsx")
+TIMESERIES_DIR = Path(f"{DATA_DIR}/2024-06-01")
+RESULTS_DIR = Path("results_smoke")
 
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 

@@ -45,3 +45,5 @@ test_analysis/
 
 #logs
 logs/
+*results*
+*outputs*

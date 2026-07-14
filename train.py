@@ -296,6 +296,20 @@ def main():
     parser.add_argument('--short_gap_steps', type=int, default=10, help='Max gap for interpolation fill')
     parser.add_argument('--medium_gap_steps', type=int, default=300, help='Max gap for ffill/bfill')
     parser.add_argument('--sample_rate_hz', type=float, default=10.0, help='Sample rate used to align sensors by start-time offset')
+    parser.add_argument('--time_axis', type=str, default='received', choices=['received', 'datetime'],
+                        help="Which timestamp is the time axis. 'received' = ReceivedTime column "
+                             "(historical default). 'datetime' = the parquet index, i.e. the GPS "
+                             "measurement time; data/README.txt says ReceivedTime 'can be ignored, "
+                             "as it does not reflect the true measurement timestamp'.")
+    parser.add_argument('--alignment', type=str, default='offset', choices=['offset', 'timestamp'],
+                        help="How sensors are placed on a common grid. 'offset' = write each "
+                             "sensor's samples contiguously from a start-time offset (historical "
+                             "default; assumes a gap-free uniform stream, so every gap permanently "
+                             "shifts the remainder). 'timestamp' = reindex each sensor onto the "
+                             "grid by its own timestamps, marking unmatched slots unobserved.")
+    parser.add_argument('--align_tolerance_ms', type=float, default=50.0,
+                        help='For --alignment timestamp: match a sample to a grid slot only if it '
+                             'is within this tolerance (default = half a sample at 10 Hz).')
     parser.add_argument('--feature_scaling', type=str, default='robust', choices=['none', 'standard', 'robust'], help='Train-only scaling applied to continuous features')
     parser.add_argument('--scaled_clip_value', type=float, default=10.0, help='Clip scaled continuous features to +/- this value; <=0 disables clipping')
     parser.add_argument('--progress_pct_step', type=int, default=5, help='Log training progress every N percent of an epoch')
@@ -385,17 +399,23 @@ def main():
     proc = PMUDataProcessor(Path(args.data_dir), Path(args.metadata_file), Path(args.inferred_locs_file))
     proc.load_metadata()
 
+    print(f"Time axis: {args.time_axis}   |   Alignment: {args.alignment}")
     sensor_payload = {}
     sensor_start_time = {}
+    sensor_timestamps = {}
     for sid in metadata_sensor_ids:
         try:
-            df = proc.load_sensor_data(int(sid))
+            df = proc.load_sensor_data(int(sid), time_axis=args.time_axis)
             if df is None or len(df) == 0:
                 continue
+            # compute_features works in row order, which load_sensor_data has
+            # already sorted by the chosen time axis.
             feats = proc.compute_features(df)
-            t_start = pd.to_datetime(df['ReceivedTime']).min()
+            ts = pd.to_datetime(df['timestamp'])
+            t_start = ts.min()
             sensor_payload[int(sid)] = feats
             sensor_start_time[int(sid)] = t_start
+            sensor_timestamps[int(sid)] = ts.to_numpy()
         except Exception as exc:
             print(f"Skipping sensor {sid}: {exc}")
 
@@ -404,32 +424,64 @@ def main():
         print("ERROR: No sensors could be loaded. Check data paths.")
         return
 
-    global_start = min(sensor_start_time[sid] for sid in sensor_ids)
-    offsets = {
-        sid: int(round((sensor_start_time[sid] - global_start).total_seconds() * args.sample_rate_hz))
-        for sid in sensor_ids
-    }
-    max_len = max(offsets[sid] + len(sensor_payload[sid]['freq_dev']) for sid in sensor_ids)
-
+    FEATS = ('freq_dev', 'rocof', 'angle_delta', 'volt_dev')
     N_loaded = len(sensor_ids)
-    freq_dev = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
-    rocof = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
-    angle_delta = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
-    volt_dev = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
-    observed_mask = np.zeros((max_len, N_loaded), dtype=np.float32)
 
-    for i, sid in enumerate(sensor_ids):
-        payload = sensor_payload[sid]
-        t0 = max(offsets[sid], 0)
-        L = len(payload['freq_dev'])
-        t1 = min(t0 + L, max_len)
-        sl = slice(t0, t1)
-        take = t1 - t0
-        freq_dev[sl, i] = payload['freq_dev'][:take]
-        rocof[sl, i] = payload['rocof'][:take]
-        angle_delta[sl, i] = payload['angle_delta'][:take]
-        volt_dev[sl, i] = payload['volt_dev'][:take]
-        observed_mask[sl, i] = 1.0
+    if args.alignment == 'timestamp':
+        # Reindex each sensor onto a uniform grid using its OWN timestamps. A gap
+        # in a sensor's stream leaves an unobserved slot instead of shifting all
+        # of its later samples, which is what contiguous placement does.
+        step = pd.Timedelta(seconds=1.0 / args.sample_rate_hz)
+        tol = pd.Timedelta(milliseconds=args.align_tolerance_ms)
+        g0 = min(pd.Timestamp(sensor_timestamps[sid].min()) for sid in sensor_ids)
+        g1 = max(pd.Timestamp(sensor_timestamps[sid].max()) for sid in sensor_ids)
+        grid = pd.date_range(g0, g1, freq=step)
+        max_len = len(grid)
+        print(f"Timestamp grid: {g0} -> {g1}  ({max_len} slots @ {args.sample_rate_hz} Hz, "
+              f"tolerance +/-{args.align_tolerance_ms:.0f} ms)")
+
+        arrays = {f: np.full((max_len, N_loaded), np.nan, dtype=np.float32) for f in FEATS}
+        observed_mask = np.zeros((max_len, N_loaded), dtype=np.float32)
+
+        for i, sid in enumerate(sensor_ids):
+            payload = sensor_payload[sid]
+            ts = pd.DatetimeIndex(sensor_timestamps[sid])
+            keep = ~ts.duplicated(keep='first')
+            ts_u = ts[keep]
+            for f in FEATS:
+                s = pd.Series(np.asarray(payload[f])[keep], index=ts_u)
+                arrays[f][:, i] = s.reindex(grid, method='nearest', tolerance=tol).to_numpy(dtype=np.float32)
+            matched = pd.Series(1.0, index=ts_u).reindex(grid, method='nearest', tolerance=tol)
+            observed_mask[:, i] = matched.notna().to_numpy().astype(np.float32)
+
+        freq_dev, rocof, angle_delta, volt_dev = (arrays[f] for f in FEATS)
+    else:
+        # Historical behaviour: contiguous placement from a start-time offset.
+        global_start = min(sensor_start_time[sid] for sid in sensor_ids)
+        offsets = {
+            sid: int(round((sensor_start_time[sid] - global_start).total_seconds() * args.sample_rate_hz))
+            for sid in sensor_ids
+        }
+        max_len = max(offsets[sid] + len(sensor_payload[sid]['freq_dev']) for sid in sensor_ids)
+
+        freq_dev = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
+        rocof = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
+        angle_delta = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
+        volt_dev = np.full((max_len, N_loaded), np.nan, dtype=np.float32)
+        observed_mask = np.zeros((max_len, N_loaded), dtype=np.float32)
+
+        for i, sid in enumerate(sensor_ids):
+            payload = sensor_payload[sid]
+            t0 = max(offsets[sid], 0)
+            L = len(payload['freq_dev'])
+            t1 = min(t0 + L, max_len)
+            sl = slice(t0, t1)
+            take = t1 - t0
+            freq_dev[sl, i] = payload['freq_dev'][:take]
+            rocof[sl, i] = payload['rocof'][:take]
+            angle_delta[sl, i] = payload['angle_delta'][:take]
+            volt_dev[sl, i] = payload['volt_dev'][:take]
+            observed_mask[sl, i] = 1.0
 
     # Keep only timesteps with sufficient node coverage.
     step_coverage = observed_mask.mean(axis=1)
